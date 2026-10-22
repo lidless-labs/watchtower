@@ -417,7 +417,7 @@ class LibreNMSClient:
             data = json.loads(content)
         except ValueError as exc:
             raise httpx.HTTPError("Invalid LibreNMS alert response") from exc
-        if not isinstance(data, dict) or data.get("status") != "ok":
+        if not isinstance(data, dict) or data.get("status") not in (None, "ok"):
             raise httpx.HTTPError("LibreNMS rejected alert request")
         return data
 

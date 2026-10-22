@@ -21,6 +21,7 @@ _NOTIFICATION_QUEUE_MAXSIZE = 1000
 _NOTIFICATION_WORKER_CONCURRENCY = 5
 _NOTIFICATION_DRAIN_TIMEOUT = 10.0
 _notification_queue: asyncio.Queue[Callable[[], Awaitable[None]]] = asyncio.Queue(maxsize=_NOTIFICATION_QUEUE_MAXSIZE)
+_notification_queue_loop: asyncio.AbstractEventLoop | None = None
 _notification_worker_tasks: list[asyncio.Task[None]] = []
 _notification_worker_lock = asyncio.Lock()
 
@@ -43,7 +44,12 @@ async def _notification_worker(semaphore: asyncio.Semaphore) -> None:
 
 async def ensure_notification_worker() -> None:
     """Start the queue worker once for the process lifetime."""
-    global _notification_worker_tasks
+    global _notification_queue, _notification_queue_loop, _notification_worker_tasks
+
+    current_loop = asyncio.get_running_loop()
+    if _notification_queue_loop is not current_loop:
+        _notification_queue = asyncio.Queue(maxsize=_NOTIFICATION_QUEUE_MAXSIZE)
+        _notification_queue_loop = current_loop
 
     if _notification_worker_tasks and any(not task.done() for task in _notification_worker_tasks):
         return
@@ -60,7 +66,7 @@ async def ensure_notification_worker() -> None:
 
 async def shutdown_notification_worker() -> None:
     """Stop the queue worker cleanly during app shutdown."""
-    global _notification_worker_tasks
+    global _notification_queue, _notification_queue_loop, _notification_worker_tasks
 
     if not _notification_worker_tasks:
         return
@@ -80,6 +86,8 @@ async def shutdown_notification_worker() -> None:
         await asyncio.gather(*_notification_worker_tasks, return_exceptions=True)
     finally:
         _notification_worker_tasks = []
+        _notification_queue = asyncio.Queue(maxsize=_NOTIFICATION_QUEUE_MAXSIZE)
+        _notification_queue_loop = None
 
 
 def _enqueue_notification(job_factory: Callable[[], Awaitable[None]]) -> None:
@@ -111,6 +119,8 @@ async def _notify_new_alerts(alerts: list[Alert]) -> None:
 
     config_dict = get_config().model_dump()
 
+    # Publish jobs only after the transition baseline is durable.
+    await redis_cache.set(CACHE_NOTIFICATION_ALERTS, current_ids)
     await ensure_notification_worker()
     alert_map = {a.id: a for a in alerts}
 
@@ -141,24 +151,22 @@ async def _notify_new_alerts(alerts: list[Alert]) -> None:
             is_recovery=True,
         ))
 
-    await redis_cache.set(CACHE_NOTIFICATION_ALERTS, current_ids)
 
-
-async def _get_device_down_alerts() -> list[Alert]:
+async def _get_device_down_alerts(topology_loader=None) -> list[Alert]:
     """Generate alerts for devices that are currently down."""
     alerts = []
 
-    from ..polling.aggregator import get_aggregated_topology
+    if topology_loader is None:
+        from ..polling.aggregator import get_aggregated_topology
 
-    topology = await get_aggregated_topology()
+        topology_loader = get_aggregated_topology
+    topology = await topology_loader()
     from ..polling.scheduler import CACHE_ACKNOWLEDGED_ALERTS
     acknowledged_alerts = await redis_cache.smembers(CACHE_ACKNOWLEDGED_ALERTS)
 
     for device_id, device in topology.devices.items():
         if device.status == DeviceStatus.DOWN:
-            if device.librenms_device_id is None:
-                continue
-            alert_id = f"device-down-{device.librenms_device_id}"
+            alert_id = f"device-down-{getattr(device, 'librenms_device_id', None) or device_id}"
             alerts.append(Alert(
                 id=alert_id,
                 device_id=device_id,
@@ -220,10 +228,14 @@ async def _get_librenms_alerts() -> list[Alert]:
     return alerts
 
 
-async def get_alerts(*, strict: bool = False) -> list[Alert]:
+async def get_alerts(*, strict: bool = False, topology_loader=None) -> list[Alert]:
     """Collect both alert sources; polling requires a complete snapshot."""
     alerts = []
-    for collect in (_get_device_down_alerts, _get_librenms_alerts):
+    collectors = (
+        lambda: _get_device_down_alerts(topology_loader),
+        _get_librenms_alerts,
+    )
+    for collect in collectors:
         try:
             alerts.extend(await collect())
         except Exception:

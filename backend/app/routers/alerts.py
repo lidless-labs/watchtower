@@ -6,9 +6,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from ..auth import require_operator
 from ..cache import redis_cache
 from ..models.alert import Alert, AlertStatus, AlertSummary
+from ..polling.aggregator import get_aggregated_topology
 from ..polling.librenms import LibreNMSAPIError, LibreNMSClient
 from ..polling.scheduler import CACHE_ACKNOWLEDGED_ALERTS, CACHE_ALERT_ACK_OVERLAY, CACHE_ALERTS
-from ..services.alert_service import get_alerts
+from ..services import alert_service
+
+_notify_new_alerts = alert_service._notify_new_alerts
+get_alerts = alert_service.get_alerts
 
 router = APIRouter()
 
@@ -46,7 +50,7 @@ def _is_librenms_alert_not_found(exc: LibreNMSAPIError) -> bool:
 @router.get("/alerts", response_model=list[AlertSummary])
 async def list_alerts(status: AlertStatus | None = None):
     """List all active alerts from device status and LibreNMS."""
-    all_alerts = await get_alerts()
+    all_alerts = await get_alerts(topology_loader=get_aggregated_topology)
     if status:
         all_alerts = [a for a in all_alerts if a.status == status]
     all_alerts.sort(key=lambda a: a.timestamp, reverse=True)
@@ -63,7 +67,7 @@ async def list_alerts(status: AlertStatus | None = None):
 @router.get("/alert/{alert_id}", response_model=Alert)
 async def get_alert(alert_id: str):
     """Get details of a specific alert."""
-    for alert in await get_alerts():
+    for alert in await get_alerts(topology_loader=get_aggregated_topology):
         if alert.id == alert_id:
             return alert
     raise HTTPException(status_code=404, detail=f"Alert '{alert_id}' not found")
