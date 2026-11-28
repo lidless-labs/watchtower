@@ -296,13 +296,16 @@ async def test_saturated_queue_retries_new_alert_without_duplicate(alert_poll, m
     upstream.get_active_alerts.return_value = [upstream_alert()]
     release_blocked_jobs = asyncio.Event()
     enqueue = alert_service._enqueue_notification
+    filler_id = 0
 
-    def fill_queue_then_enqueue(job_factory):
+    def fill_queue_then_enqueue(event_id, alert_id, job_factory):
+        nonlocal filler_id
         queue = alert_service._notification_queue
         while not queue.full():
-            enqueue(lambda: release_blocked_jobs.wait())
+            filler_id += 1
+            enqueue(f"filler:{filler_id}", "filler", lambda: release_blocked_jobs.wait())
         assert queue.full()
-        return enqueue(job_factory)
+        return enqueue(event_id, alert_id, job_factory)
 
     monkeypatch.setattr(alert_service, "_enqueue_notification", fill_queue_then_enqueue)
     await polling.poll_alerts()
@@ -335,13 +338,16 @@ async def test_saturated_queue_retries_recovery_without_duplicate(alert_poll, mo
     upstream.get_active_alerts.return_value = []
     release_blocked_jobs = asyncio.Event()
     enqueue = alert_service._enqueue_notification
+    filler_id = 0
 
-    def fill_queue_then_enqueue(job_factory):
+    def fill_queue_then_enqueue(event_id, alert_id, job_factory):
+        nonlocal filler_id
         queue = alert_service._notification_queue
         while not queue.full():
-            enqueue(lambda: release_blocked_jobs.wait())
+            filler_id += 1
+            enqueue(f"filler:{filler_id}", "filler", lambda: release_blocked_jobs.wait())
         assert queue.full()
-        return enqueue(job_factory)
+        return enqueue(event_id, alert_id, job_factory)
 
     monkeypatch.setattr(alert_service, "_enqueue_notification", fill_queue_then_enqueue)
     await polling.poll_alerts()
@@ -359,3 +365,154 @@ async def test_saturated_queue_retries_recovery_without_duplicate(alert_poll, mo
     await polling.poll_alerts()
     await drain()
     assert dispatch.await_count == 1
+
+
+async def test_failed_pending_cleanup_write_retries_without_losing_notification(alert_poll, monkeypatch):
+    from redis.exceptions import ConnectionError
+
+    from app.cache import redis_cache
+    from app.services import alert_service
+
+    upstream, _, _ = alert_poll
+    upstream.get_active_alerts.return_value = [upstream_alert()]
+    sent = asyncio.Event()
+    dispatch = AsyncMock(side_effect=lambda **_kwargs: sent.set())
+    monkeypatch.setattr(notification_service, "dispatch", dispatch)
+    original_set = redis_cache.set
+
+    async def fail_cleanup_write(key, value, ttl=None):
+        if key == alert_service.CACHE_NOTIFICATION_ALERTS and sent.is_set():
+            raise ConnectionError("injected pending cleanup failure")
+        await original_set(key, value, ttl)
+
+    monkeypatch.setattr(redis_cache, "set", fail_cleanup_write)
+    await polling.poll_alerts()
+    await asyncio.wait_for(sent.wait(), timeout=1)
+    await drain()
+
+    snapshot = await redis_cache.get_json(alert_service.CACHE_NOTIFICATION_ALERTS)
+    assert len(snapshot["pending_notifications"]) == 1
+
+    monkeypatch.setattr(redis_cache, "set", original_set)
+    await polling.poll_alerts()
+    await drain()
+    assert dispatch.await_count == 2  # at-least-once delivery permits this duplicate
+    assert (await redis_cache.get_json(alert_service.CACHE_NOTIFICATION_ALERTS))["pending_notifications"] == []
+    await polling.poll_alerts()
+    await drain()
+    assert dispatch.await_count == 2
+
+
+async def test_shutdown_cancellation_retries_accepted_job_on_next_poll(alert_poll, monkeypatch):
+    from app.services import alert_service
+
+    upstream, _, dispatch = alert_poll
+    upstream.get_active_alerts.return_value = [upstream_alert()]
+    started = asyncio.Event()
+
+    async def block_dispatch(**_kwargs):
+        started.set()
+        await asyncio.Future()
+
+    dispatch.side_effect = block_dispatch
+    monkeypatch.setattr(alert_service, "_NOTIFICATION_DRAIN_TIMEOUT", 0.01)
+    await polling.poll_alerts()
+    await asyncio.wait_for(started.wait(), timeout=1)
+    await shutdown_notification_worker()
+
+    snapshot = await alert_service.redis_cache.get_json(alert_service.CACHE_NOTIFICATION_ALERTS)
+    assert len(snapshot["pending_notifications"]) == 1
+
+    dispatch.side_effect = None
+    await polling.poll_alerts()
+    await drain()
+    assert dispatch.await_count == 2
+    assert (await alert_service.redis_cache.get_json(alert_service.CACHE_NOTIFICATION_ALERTS))["pending_notifications"] == []
+    await polling.poll_alerts()
+    await drain()
+    assert dispatch.await_count == 2
+
+
+async def test_pending_backlog_cap_keeps_newest_recoveries(alert_poll, monkeypatch, caplog):
+    from app.cache import redis_cache
+    from app.services import alert_service
+
+    monkeypatch.delenv("WATCHTOWER_NOTIFICATION_PENDING_MAXSIZE", raising=False)
+    monkeypatch.setattr(alert_service, "_NOTIFICATION_PENDING_MAXSIZE", 3)
+    monkeypatch.setattr(alert_service, "_enqueue_notification", lambda *_args: False)
+    open_alerts = {f"librenms-{alert_id}": f"device-{alert_id}" for alert_id in range(1, 5)}
+    await redis_cache.set(alert_service.CACHE_NOTIFICATION_ALERTS, {
+        "open_alerts": open_alerts,
+        "pending_notifications": [],
+        "transition_sequences": {},
+    })
+
+    await alert_service._notify_new_alerts([])
+    await drain()
+
+    snapshot = await redis_cache.get_json(alert_service.CACHE_NOTIFICATION_ALERTS)
+    pending = snapshot["pending_notifications"]
+    assert snapshot["open_alerts"] == {}
+    assert len(pending) == 3
+    assert [event["alert_id"] for event in pending] == ["librenms-2", "librenms-3", "librenms-4"]
+    assert all(event["type"] == "recovery" for event in pending)
+    assert "Dropped 1 oldest pending alert notification" in caplog.text
+
+
+async def test_down_up_down_up_transitions_keep_distinct_ordered_jobs(alert_poll, monkeypatch):
+    from app.services import alert_service
+
+    upstream, _, dispatch = alert_poll
+    enqueue = alert_service._enqueue_notification
+    monkeypatch.setattr(alert_service, "_enqueue_notification", lambda *_args: False)
+    upstream.get_active_alerts.return_value = [upstream_alert()]
+    await polling.poll_alerts()
+    upstream.get_active_alerts.return_value = []
+    await polling.poll_alerts()
+    upstream.get_active_alerts.return_value = [upstream_alert()]
+    await polling.poll_alerts()
+    upstream.get_active_alerts.return_value = []
+    await polling.poll_alerts()
+
+    snapshot = await alert_service.redis_cache.get_json(alert_service.CACHE_NOTIFICATION_ALERTS)
+    pending = snapshot["pending_notifications"]
+    assert [event["type"] for event in pending] == ["alert", "recovery", "alert", "recovery"]
+    assert [event["sequence"] for event in pending] == [1, 2, 3, 4]
+    assert len({event["id"] for event in pending}) == 4
+
+    monkeypatch.setattr(alert_service, "_enqueue_notification", enqueue)
+    for _ in range(4):
+        await polling.poll_alerts()
+        await alert_service._notification_queue.join()
+
+    assert dispatch.await_count == 4
+    assert [call.kwargs.get("is_recovery", False) for call in dispatch.await_args_list] == [False, True, False, True]
+    await polling.poll_alerts()
+    await alert_service._notification_queue.join()
+    assert dispatch.await_count == 4
+    await drain()
+
+
+async def test_backlog_cap_retains_newest_transition_per_alert(alert_poll, monkeypatch):
+    from app.cache import redis_cache
+    from app.services import alert_service
+
+    monkeypatch.delenv("WATCHTOWER_NOTIFICATION_PENDING_MAXSIZE", raising=False)
+    monkeypatch.setattr(alert_service, "_NOTIFICATION_PENDING_MAXSIZE", 2)
+    monkeypatch.setattr(alert_service, "_enqueue_notification", lambda *_args: False)
+    alert_id = "librenms-7"
+    await redis_cache.set(alert_service.CACHE_NOTIFICATION_ALERTS, {
+        "open_alerts": {},
+        "pending_notifications": [
+            {"id": f"{alert_id}:1", "alert_id": alert_id, "sequence": 1, "type": "alert"},
+            {"id": f"{alert_id}:2", "alert_id": alert_id, "sequence": 2, "type": "recovery"},
+            {"id": f"{alert_id}:3", "alert_id": alert_id, "sequence": 3, "type": "alert"},
+        ],
+        "transition_sequences": {alert_id: 3},
+    })
+
+    await alert_service._notify_new_alerts([])
+    await drain()
+
+    pending = (await redis_cache.get_json(alert_service.CACHE_NOTIFICATION_ALERTS))["pending_notifications"]
+    assert [event["sequence"] for event in pending] == [2, 3]
