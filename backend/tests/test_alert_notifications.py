@@ -287,3 +287,75 @@ async def test_recovery_waits_for_persisted_baseline_and_retries_once(alert_poll
     await polling.poll_alerts()
     await drain()
     assert dispatch.await_count == 2
+
+
+async def test_saturated_queue_retries_new_alert_without_duplicate(alert_poll, monkeypatch):
+    from app.services import alert_service
+
+    upstream, _, dispatch = alert_poll
+    upstream.get_active_alerts.return_value = [upstream_alert()]
+    release_blocked_jobs = asyncio.Event()
+    enqueue = alert_service._enqueue_notification
+
+    def fill_queue_then_enqueue(job_factory):
+        queue = alert_service._notification_queue
+        while not queue.full():
+            enqueue(lambda: release_blocked_jobs.wait())
+        assert queue.full()
+        return enqueue(job_factory)
+
+    monkeypatch.setattr(alert_service, "_enqueue_notification", fill_queue_then_enqueue)
+    await polling.poll_alerts()
+    saturated_queue = alert_service._notification_queue
+    release_blocked_jobs.set()
+    await saturated_queue.join()
+    await drain()
+    dispatch.assert_not_awaited()
+
+    monkeypatch.setattr(alert_service, "_enqueue_notification", enqueue)
+    await polling.poll_alerts()
+    await drain()
+    assert dispatch.await_count == 1
+    assert dispatch.call_args.kwargs["alert_id"] == "librenms-7"
+    await polling.poll_alerts()
+    await drain()
+    assert dispatch.await_count == 1
+
+
+async def test_saturated_queue_retries_recovery_without_duplicate(alert_poll, monkeypatch):
+    from app.services import alert_service
+
+    upstream, _, dispatch = alert_poll
+    upstream.get_active_alerts.return_value = [upstream_alert()]
+    await polling.poll_alerts()
+    await drain()
+    assert dispatch.await_count == 1
+    dispatch.reset_mock()
+
+    upstream.get_active_alerts.return_value = []
+    release_blocked_jobs = asyncio.Event()
+    enqueue = alert_service._enqueue_notification
+
+    def fill_queue_then_enqueue(job_factory):
+        queue = alert_service._notification_queue
+        while not queue.full():
+            enqueue(lambda: release_blocked_jobs.wait())
+        assert queue.full()
+        return enqueue(job_factory)
+
+    monkeypatch.setattr(alert_service, "_enqueue_notification", fill_queue_then_enqueue)
+    await polling.poll_alerts()
+    saturated_queue = alert_service._notification_queue
+    release_blocked_jobs.set()
+    await saturated_queue.join()
+    await drain()
+    dispatch.assert_not_awaited()
+
+    monkeypatch.setattr(alert_service, "_enqueue_notification", enqueue)
+    await polling.poll_alerts()
+    await drain()
+    assert dispatch.await_count == 1
+    assert dispatch.call_args.kwargs["is_recovery"] is True
+    await polling.poll_alerts()
+    await drain()
+    assert dispatch.await_count == 1

@@ -90,66 +90,104 @@ async def shutdown_notification_worker() -> None:
         _notification_queue_loop = None
 
 
-def _enqueue_notification(job_factory: Callable[[], Awaitable[None]]) -> None:
-    """Queue a notification job, dropping the oldest item on overflow."""
-    if _notification_queue.full():
-        try:
-            _notification_queue.get_nowait()
-            _notification_queue.task_done()
-            logger.warning("Notification queue full. Dropping oldest pending notification.")
-        except asyncio.QueueEmpty:
-            logger.warning("Notification queue reported full but was empty when trimming.")
-
+def _enqueue_notification(job_factory: Callable[[], Awaitable[None]]) -> bool:
+    """Queue a notification job without evicting accepted pending jobs."""
     try:
         _notification_queue.put_nowait(job_factory)
     except asyncio.QueueFull:
-        logger.warning("Notification queue still full after trimming. Dropping new notification.")
+        logger.warning("Notification queue full. Deferring new notification until a later poll.")
+        return False
+    return True
 
 
 async def _notify_new_alerts(alerts: list[Alert]) -> None:
-    """Queue notifications for newly appeared or resolved alerts."""
-    previous_ids = await redis_cache.get_json(CACHE_NOTIFICATION_ALERTS) or {}
-    current_ids = {a.id: a.device_id for a in alerts if a.status in (AlertStatus.ACTIVE, AlertStatus.ACKNOWLEDGED)}
+    """Queue alert transitions and retain unaccepted jobs for the next poll."""
+    raw_snapshot = await redis_cache.get_json(CACHE_NOTIFICATION_ALERTS) or {}
+    if "open_alerts" in raw_snapshot and "pending_notifications" in raw_snapshot:
+        previous_ids = raw_snapshot.get("open_alerts") or {}
+        pending = raw_snapshot.get("pending_notifications") or {}
+    else:
+        # Read the flat baseline written by earlier versions of Watchtower.
+        previous_ids = raw_snapshot
+        pending = {}
+
+    current_ids = {
+        alert.id: alert.device_id
+        for alert in alerts
+        if alert.status in (AlertStatus.ACTIVE, AlertStatus.ACKNOWLEDGED)
+    }
     new_ids = current_ids.keys() - previous_ids.keys()
     resolved_ids = previous_ids.keys() - current_ids.keys()
-
-    if not new_ids and not resolved_ids:
-        await redis_cache.set(CACHE_NOTIFICATION_ALERTS, current_ids)
-        return
-
-    config_dict = get_config().model_dump()
-
-    # Publish jobs only after the transition baseline is durable.
-    await redis_cache.set(CACHE_NOTIFICATION_ALERTS, current_ids)
-    await ensure_notification_worker()
-    alert_map = {a.id: a for a in alerts}
+    alert_map = {alert.id: alert for alert in alerts}
 
     for alert_id in new_ids:
         alert = alert_map.get(alert_id)
         if not alert or alert.status != AlertStatus.ACTIVE:
             continue
         severity = alert.severity.value if hasattr(alert.severity, "value") else str(alert.severity)
-        _enqueue_notification(lambda alert=alert, severity=severity: notification_service.dispatch(
-            alert_id=alert.id,
-            alert_type="alert",
-            severity=severity,
-            device=alert.device_id,
-            message=alert.message,
-            details=alert.details or "",
-            config=config_dict,
-        ))
+        pending.setdefault(f"alert:{alert_id}", {
+            "type": "alert",
+            "alert_id": alert.id,
+            "severity": severity,
+            "device": alert.device_id,
+            "message": alert.message,
+            "details": alert.details or "",
+        })
 
     for alert_id in resolved_ids:
-        device_id = previous_ids.get(alert_id) or alert_id
-        _enqueue_notification(lambda alert_id=alert_id, device_id=device_id: notification_service.dispatch(
-            alert_id=alert_id,
-            alert_type="recovery",
-            severity="info",
-            device=device_id,
-            message=f"Alert resolved: {alert_id}",
-            config=config_dict,
-            is_recovery=True,
-        ))
+        pending.setdefault(f"recovery:{alert_id}", {
+            "type": "recovery",
+            "alert_id": alert_id,
+            "device": previous_ids.get(alert_id) or alert_id,
+        })
+
+    if pending:
+        config_dict = get_config().model_dump()
+    else:
+        config_dict = None
+
+    # Persist transitions before queueing. A full queue leaves the job in this
+    # snapshot so a later poll can retry it even though the alert state moved on.
+    snapshot = {
+        "open_alerts": current_ids,
+        "pending_notifications": pending,
+    }
+    await redis_cache.set(CACHE_NOTIFICATION_ALERTS, snapshot)
+
+    if not pending:
+        return
+
+    await ensure_notification_worker()
+    accepted = []
+    for pending_id, event in pending.items():
+        if event["type"] == "alert":
+            accepted_job = _enqueue_notification(lambda event=event: notification_service.dispatch(
+                alert_id=event["alert_id"],
+                alert_type="alert",
+                severity=event["severity"],
+                device=event["device"],
+                message=event["message"],
+                details=event["details"],
+                config=config_dict,
+            ))
+        else:
+            accepted_job = _enqueue_notification(lambda event=event: notification_service.dispatch(
+                alert_id=event["alert_id"],
+                alert_type="recovery",
+                severity="info",
+                device=event["device"],
+                message=f"Alert resolved: {event['alert_id']}",
+                config=config_dict,
+                is_recovery=True,
+            ))
+        if accepted_job:
+            accepted.append(pending_id)
+
+    if accepted:
+        for pending_id in accepted:
+            pending.pop(pending_id, None)
+        snapshot["pending_notifications"] = pending
+        await redis_cache.set(CACHE_NOTIFICATION_ALERTS, snapshot)
 
 
 async def _get_device_down_alerts(topology_loader=None) -> list[Alert]:
