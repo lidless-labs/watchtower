@@ -117,6 +117,7 @@ class PollingConfig(BaseModel):
     topology: int = 300
     interfaces: int = 60
     proxmox: int = 60
+    proxmox_tasks: int = Field(default=300, ge=1)
 
 
 class DiscordConfig(BaseModel):

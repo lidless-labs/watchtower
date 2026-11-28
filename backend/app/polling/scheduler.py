@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime
 from typing import Any
 
@@ -18,7 +19,9 @@ from app.cache import redis_cache
 from app.config import get_config, get_settings, settings
 from app.history import history_writer, influx_client
 from app.polling.librenms import LibreNMSClient, LibreNMSDevice
-from app.polling.proxmox import ProxmoxClient
+from app.polling.proxmox import (
+    ProxmoxClient, _PROXMOX_NODE_FETCH_TIMEOUT, _PROXMOX_NODE_FETCH_CONCURRENCY,
+)
 from app.polling.speedtest import (
     run_speedtest,
     log_to_csv as speedtest_log_to_csv,
@@ -37,6 +40,9 @@ CACHE_ACKNOWLEDGED_ALERTS = "watchtower:acknowledged_alerts"
 CACHE_ALERT_ACK_OVERLAY = "watchtower:librenms_ack_overlay"
 CACHE_HEALTH = "watchtower:health"
 CACHE_PROXMOX = "watchtower:proxmox"
+CACHE_PROXMOX_FAILED_TASKS = "watchtower:proxmox_failed_tasks"
+PROXMOX_TASK_WINDOW = 24 * 60 * 60
+_PROXMOX_TASK_LIMIT = 1000
 CACHE_PROXMOX_VMS = "watchtower:proxmox_vms"
 CACHE_LINKS = "watchtower:links"
 CACHE_VLANS = "watchtower:vlans"
@@ -127,6 +133,15 @@ class PollingScheduler:
                 replace_existing=True,
             )
 
+            self._scheduler.add_job(
+                poll_proxmox_tasks,
+                IntervalTrigger(seconds=polling.proxmox_tasks),
+                id="poll_proxmox_tasks",
+                name="Poll failed Proxmox tasks",
+                replace_existing=True,
+                next_run_time=dt.now(),
+            )
+
         # Speedtest polling (if configured)
         speedtest_config = getattr(self._config, "speedtest", None)
         if speedtest_config and getattr(speedtest_config, "enabled", False):
@@ -179,6 +194,7 @@ class PollingScheduler:
             poll_links(),
             poll_vlans(),
             poll_proxmox(),
+            poll_proxmox_tasks(),
             return_exceptions=True,
         )
 
@@ -675,6 +691,62 @@ async def poll_proxmox() -> None:
 
     except Exception as e:
         logger.error("Failed to poll Proxmox: %s", e)
+
+
+async def poll_proxmox_tasks() -> None:
+    """Cache bounded task history, retaining failed sources on incomplete polls.
+
+    A single snapshot contains both rows and completeness. Notification polling
+    must never interpret a failed node fetch as a recovery.
+    """
+    try:
+        configs = get_settings().get_all_proxmox_configs()
+        previous = await redis_cache.get_json(CACHE_PROXMOX_FAILED_TASKS) or {}
+        since = int(time.time()) - PROXMOX_TASK_WINDOW
+        tasks = []
+        complete = True
+        semaphore = asyncio.Semaphore(_PROXMOX_NODE_FETCH_CONCURRENCY)
+
+        for instance, config in configs:
+            try:
+                async with ProxmoxClient(
+                    base_url=config.url, token_id=config.token_id,
+                    token_secret=config.token_secret, verify_ssl=config.verify_ssl,
+                ) as client:
+                    nodes = await asyncio.wait_for(client.get_nodes(), _PROXMOX_NODE_FETCH_TIMEOUT)
+
+                    async def fetch(node):
+                        try:
+                            async with semaphore:
+                                rows = await asyncio.wait_for(
+                                    client.get_failed_tasks(node.node, since, _PROXMOX_TASK_LIMIT),
+                                    _PROXMOX_NODE_FETCH_TIMEOUT,
+                                )
+                            return node.node, rows
+                        except Exception:
+                            logger.warning("Failed fetching Proxmox tasks for node %s", node.node, exc_info=True)
+                            return node.node, None
+
+                    results = await asyncio.gather(*(fetch(node) for node in nodes))
+                    for node, rows in results:
+                        if rows is None:
+                            complete = False
+                            tasks.extend(t for t in previous.get("tasks", [])
+                                         if t["instance"] == instance and t["node"] == node)
+                        else:
+                            if len(rows) >= _PROXMOX_TASK_LIMIT:
+                                complete = False
+                            tasks.extend({**row.model_dump(), "instance": instance} for row in rows)
+            except Exception:
+                complete = False
+                logger.warning("Failed fetching Proxmox task history for instance %s", instance, exc_info=True)
+                tasks.extend(t for t in previous.get("tasks", []) if t["instance"] == instance)
+
+        tasks = list({t["upid"]: t for t in tasks if t["endtime"] >= since}.values())
+        tasks.sort(key=lambda t: t["endtime"], reverse=True)
+        await redis_cache.set(CACHE_PROXMOX_FAILED_TASKS, {"tasks": tasks, "complete": complete})
+    except Exception:
+        logger.exception("Failed to poll Proxmox tasks")
 
 
 async def poll_speedtest() -> None:

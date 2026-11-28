@@ -78,6 +78,20 @@ class ProxmoxVM(BaseModel):
         return round((self.mem or 0) / self.maxmem * 100, 2)
 
 
+class ProxmoxFailedTask(BaseModel):
+    """A completed failed task; task identifiers and status are upstream data."""
+
+    upid: str
+    node: str
+    type: str
+    status: str
+    starttime: int
+    endtime: int
+    id: str = ""
+    category: str = "task"
+    instance: str = "primary"
+
+
 class ProxmoxClient:
     """
     Async client for Proxmox VE API
@@ -148,6 +162,22 @@ class ProxmoxClient:
             return ProxmoxNode(**node_data)
         except httpx.HTTPStatusError:
             return None
+
+    async def get_failed_tasks(self, node: str, since: int, limit: int) -> list[ProxmoxFailedTask]:
+        """Read completed errors from the bounded node task history."""
+        data = await self._get(
+            f"/nodes/{_path_segment(node)}/tasks",
+            params={"errors": 1, "since": since, "limit": limit},
+        )
+        tasks = []
+        for raw in data["data"]:
+            task = ProxmoxFailedTask(**{
+                **raw, "node": node,
+                "category": "backup" if raw.get("type") == "vzdump" else "task",
+            })
+            if task.status != "OK" and task.endtime >= since:
+                tasks.append(task)
+        return tasks
 
     # ─────────────────────────────────────────────────────────────
     # VM/Container endpoints

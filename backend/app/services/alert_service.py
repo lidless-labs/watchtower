@@ -8,11 +8,12 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 from ..cache import redis_cache
-from ..config import get_config
+from ..config import get_config, get_settings
 from ..models.alert import Alert, AlertStatus, AlertSeverity
 from ..models.device import DeviceStatus
 from .notification_service import notification_service
@@ -418,12 +419,43 @@ async def _get_librenms_alerts() -> list[Alert]:
     return alerts
 
 
+async def _get_proxmox_task_alerts(*, strict: bool = False) -> list[Alert]:
+    from ..polling.scheduler import (
+        CACHE_PROXMOX_FAILED_TASKS, CACHE_ACKNOWLEDGED_ALERTS, PROXMOX_TASK_WINDOW,
+    )
+
+    if not get_settings().get_all_proxmox_configs():
+        return []
+    snapshot = await redis_cache.get_json(CACHE_PROXMOX_FAILED_TASKS) or {}
+    if strict and not snapshot.get("complete", False):
+        raise RuntimeError("Incomplete Proxmox task snapshot")
+    acknowledged = await redis_cache.smembers(CACHE_ACKNOWLEDGED_ALERTS)
+    since = int(time.time()) - PROXMOX_TASK_WINDOW
+    alerts = []
+    for task in snapshot.get("tasks", []):
+        if task["endtime"] < since:
+            continue
+        alert_id = f"proxmox-task-{task['upid']}"
+        label = "Backup" if task["category"] == "backup" else "Task"
+        alerts.append(Alert(
+            id=alert_id,
+            device_id=f"{task['instance']}:{task['node']}",
+            severity=AlertSeverity.WARNING,
+            message=f"{label} failed on {task['node']}: {task['type']}",
+            details=task["status"],
+            status=AlertStatus.ACKNOWLEDGED if alert_id in acknowledged else AlertStatus.ACTIVE,
+            timestamp=datetime.utcfromtimestamp(task["endtime"]),
+        ))
+    return alerts
+
+
 async def get_alerts(*, strict: bool = False, topology_loader=None) -> list[Alert]:
-    """Collect both alert sources; polling requires a complete snapshot."""
+    """Collect alert sources; polling requires a complete snapshot."""
     alerts = []
     collectors = (
         lambda: _get_device_down_alerts(topology_loader),
         _get_librenms_alerts,
+        lambda: _get_proxmox_task_alerts(strict=strict),
     )
     for collect in collectors:
         try:

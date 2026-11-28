@@ -213,3 +213,15 @@ def test_node_and_vm_zero_memory_are_safe():
     vm = ProxmoxVM(vmid=1, name="vm", node="pve-a", type="qemu", status="stopped", maxmem=0)
     assert node.memory_percent == vm.memory_percent == 0
     assert vm.cpu_percent == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_tasks_encodes_node_and_forwards_bounds(make_client):
+    def handler(request):
+        assert request.method == "GET"
+        assert request.url.raw_path.startswith(b"/api2/json/nodes/pve%2Fa/tasks?")
+        assert dict(request.url.params) == {"errors": "1", "since": "123", "limit": "7"}
+        return httpx.Response(200, json={"data": []})
+
+    async with make_client(handler) as client:
+        assert await client.get_failed_tasks("pve/a", since=123, limit=7) == []
