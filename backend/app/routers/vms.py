@@ -1,12 +1,25 @@
 """VM API routes for Proxmox VMs and containers."""
 
-from fastapi import APIRouter
+import time
+
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
+from ..auth import require_viewer
 from ..cache import redis_cache
+from ..polling.proxmox import ProxmoxFailedTask
+from ..polling.scheduler import CACHE_PROXMOX_FAILED_TASKS, PROXMOX_TASK_WINDOW
 from ..polling.scheduler import CACHE_PROXMOX_VMS, CACHE_PROXMOX
 
 router = APIRouter()
+
+
+@router.get("/vms/tasks/failed", response_model=list[ProxmoxFailedTask], dependencies=[Depends(require_viewer)])
+async def list_failed_tasks():
+    """Return cached failed tasks from the last 24 hours without upstream I/O."""
+    snapshot = await redis_cache.get_json(CACHE_PROXMOX_FAILED_TASKS) or {}
+    since = int(time.time()) - PROXMOX_TASK_WINDOW
+    return [task for task in snapshot.get("tasks", []) if task["endtime"] >= since]
 
 
 class ProxmoxVMResponse(BaseModel):

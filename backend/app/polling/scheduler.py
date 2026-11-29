@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import time
+from contextlib import AsyncExitStack
 from datetime import datetime
 from typing import Any
 
@@ -18,7 +21,9 @@ from app.cache import redis_cache
 from app.config import get_config, get_settings, settings
 from app.history import history_writer, influx_client
 from app.polling.librenms import LibreNMSClient, LibreNMSDevice
-from app.polling.proxmox import ProxmoxClient
+from app.polling.proxmox import (
+    ProxmoxClient, _PROXMOX_NODE_FETCH_TIMEOUT, _PROXMOX_NODE_FETCH_CONCURRENCY,
+)
 from app.polling.speedtest import (
     run_speedtest,
     log_to_csv as speedtest_log_to_csv,
@@ -37,6 +42,12 @@ CACHE_ACKNOWLEDGED_ALERTS = "watchtower:acknowledged_alerts"
 CACHE_ALERT_ACK_OVERLAY = "watchtower:librenms_ack_overlay"
 CACHE_HEALTH = "watchtower:health"
 CACHE_PROXMOX = "watchtower:proxmox"
+CACHE_PROXMOX_FAILED_TASKS = "watchtower:proxmox_failed_tasks"
+PROXMOX_TASK_WINDOW = 24 * 60 * 60
+_PROXMOX_TASK_LIMIT = 1000
+_PROXMOX_TASK_MAX_PAGES = 10
+_PROXMOX_MISSING_NODE_GRACE_POLLS = 3
+_PROXMOX_MAX_TASK_DURATION_SECONDS_ENV = "WATCHTOWER_PROXMOX_MAX_TASK_DURATION_SECONDS"
 CACHE_PROXMOX_VMS = "watchtower:proxmox_vms"
 CACHE_LINKS = "watchtower:links"
 CACHE_VLANS = "watchtower:vlans"
@@ -127,6 +138,15 @@ class PollingScheduler:
                 replace_existing=True,
             )
 
+            self._scheduler.add_job(
+                poll_proxmox_tasks,
+                IntervalTrigger(seconds=polling.proxmox_tasks),
+                id="poll_proxmox_tasks",
+                name="Poll failed Proxmox tasks",
+                replace_existing=True,
+                next_run_time=dt.now(),
+            )
+
         # Speedtest polling (if configured)
         speedtest_config = getattr(self._config, "speedtest", None)
         if speedtest_config and getattr(speedtest_config, "enabled", False):
@@ -179,6 +199,7 @@ class PollingScheduler:
             poll_links(),
             poll_vlans(),
             poll_proxmox(),
+            poll_proxmox_tasks(),
             return_exceptions=True,
         )
 
@@ -675,6 +696,247 @@ async def poll_proxmox() -> None:
 
     except Exception as e:
         logger.error("Failed to poll Proxmox: %s", e)
+
+
+async def poll_proxmox_tasks() -> None:
+    """Cache recent task history, retaining failed sources on incomplete polls.
+
+    A single snapshot contains both rows and completeness. Notification polling
+    must never interpret a failed node fetch as a recovery.
+    """
+    try:
+        configs = get_settings().get_all_proxmox_configs()
+        previous = await redis_cache.get_json(CACHE_PROXMOX_FAILED_TASKS) or {}
+        cutoff = int(time.time()) - PROXMOX_TASK_WINDOW
+        try:
+            max_duration = int(os.getenv(_PROXMOX_MAX_TASK_DURATION_SECONDS_ENV, str(PROXMOX_TASK_WINDOW)))
+            if max_duration < 1:
+                raise ValueError("must be positive")
+        except ValueError:
+            logger.warning("Invalid %s value; using %d seconds", _PROXMOX_MAX_TASK_DURATION_SECONDS_ENV, PROXMOX_TASK_WINDOW)
+            max_duration = PROXMOX_TASK_WINDOW
+        request_since = cutoff - max_duration
+
+        previous_tasks = previous.get("tasks", [])
+        previous_continuations = previous.get("continuations", {})
+        previous_missing = previous.get("missing_nodes", {})
+        tasks_by_node: dict[str, list[dict]] = {}
+        for task_row in previous_tasks:
+            key = f"{task_row['instance']}:{task_row['node']}"
+            tasks_by_node.setdefault(key, []).append(task_row)
+
+        complete = True
+        continuations: dict[str, dict] = {}
+        missing_nodes: dict[str, int] = {}
+        node_entries: list[dict] = []
+        listed_instances: set[str] = set()
+        failed_instances: set[str] = set()
+        semaphore = asyncio.Semaphore(_PROXMOX_NODE_FETCH_CONCURRENCY)
+
+        async with AsyncExitStack() as stack:
+            for instance, config in configs:
+                try:
+                    client = await stack.enter_async_context(ProxmoxClient(
+                        base_url=config.url, token_id=config.token_id,
+                        token_secret=config.token_secret, verify_ssl=config.verify_ssl,
+                    ))
+                    nodes = await asyncio.wait_for(client.get_nodes(), _PROXMOX_NODE_FETCH_TIMEOUT)
+                    listed_instances.add(instance)
+                    node_entries.extend({
+                        "key": f"{instance}:{node.node}",
+                        "instance": instance,
+                        "node": node,
+                        "client": client,
+                    } for node in nodes)
+                except Exception:
+                    complete = False
+                    logger.warning("Failed fetching Proxmox task history for instance %s", instance, exc_info=True)
+                    prior_keys = set(tasks_by_node) | set(previous_continuations) | set(previous_missing)
+                    for key in prior_keys:
+                        if key.startswith(f"{instance}:") and key in previous_continuations:
+                            continuations[key] = previous_continuations[key]
+                    missing_nodes.update({
+                        key: value for key, value in previous_missing.items()
+                        if key.startswith(f"{instance}:")
+                    })
+                    # Keep the prior tasks and continuation for an instance whose node list failed.
+                    failed_instances.add(instance)
+
+            node_keys = [entry["key"] for entry in node_entries]
+            rotation_start = previous.get("next_node_key")
+            rotation_index = node_keys.index(rotation_start) if rotation_start in node_keys else 0
+            ordered_keys = node_keys[rotation_index:] + node_keys[:rotation_index]
+            pointer = 0
+            entries_by_key = {entry["key"]: entry for entry in node_entries}
+            states: dict[str, dict] = {}
+            for key in node_keys:
+                entry = entries_by_key[key]
+                known_rows = tasks_by_node.get(key, [])
+                states[key] = {
+                    "entry": entry,
+                    "known_upids": {row["upid"] for row in known_rows},
+                    "rows": [],
+                    "start": 0,
+                    "active": True,
+                    "requested": False,
+                    "continuation": previous_continuations.get(key),
+                    "boundary_reached": not previous_continuations.get(key),
+                    "last_row": None,
+                    "pages": 0,
+                    "failed": False,
+                }
+                missing_nodes.pop(key, None)
+
+            async def fetch_page(state):
+                try:
+                    async with semaphore:
+                        return await asyncio.wait_for(
+                            state["entry"]["client"].get_failed_tasks(
+                                state["entry"]["node"].node,
+                                request_since,
+                                _PROXMOX_TASK_LIMIT,
+                                start=state["start"],
+                            ),
+                            _PROXMOX_NODE_FETCH_TIMEOUT,
+                        )
+                except Exception as exc:
+                    return exc
+
+            pages_used = 0
+            while pages_used < _PROXMOX_TASK_MAX_PAGES and any(state["active"] for state in states.values()):
+                capacity = min(_PROXMOX_TASK_MAX_PAGES - pages_used, sum(
+                    state["active"] for state in states.values()
+                ))
+                wave_keys = []
+                examined = 0
+                while len(wave_keys) < capacity and examined < len(ordered_keys):
+                    key = ordered_keys[pointer]
+                    pointer = (pointer + 1) % len(ordered_keys)
+                    examined += 1
+                    if states[key]["active"]:
+                        wave_keys.append(key)
+                if not wave_keys:
+                    break
+                pages_used += len(wave_keys)
+                for key in wave_keys:
+                    states[key]["requested"] = True
+                results = await asyncio.gather(*(fetch_page(states[key]) for key in wave_keys))
+                for key, page_rows in zip(wave_keys, results):
+                    state = states[key]
+                    if isinstance(page_rows, Exception):
+                        logger.warning(
+                            "Failed fetching Proxmox tasks for node %s: %s",
+                            state["entry"]["node"].node, page_rows,
+                        )
+                        complete = False
+                        state["active"] = False
+                        state["failed"] = True
+                        continue
+                    if page_rows is None:
+                        complete = False
+                        state["active"] = False
+                        continue
+                    state["pages"] += 1
+                    if page_rows:
+                        state["last_row"] = page_rows[-1]
+                    state["start"] += len(page_rows)
+                    boundary_upid = (state["continuation"] or {}).get("boundary_upid")
+                    reached_known = False
+                    for row in page_rows:
+                        if not state["boundary_reached"]:
+                            if row.upid == boundary_upid:
+                                state["boundary_reached"] = True
+                            elif row.upid not in state["known_upids"]:
+                                state["rows"].append(row)
+                                state["known_upids"].add(row.upid)
+                            continue
+                        if row.upid in state["known_upids"]:
+                            reached_known = True
+                            break
+                        state["rows"].append(row)
+                        state["known_upids"].add(row.upid)
+                    if reached_known or len(page_rows) < _PROXMOX_TASK_LIMIT:
+                        state["active"] = False
+                        if len(page_rows) < _PROXMOX_TASK_LIMIT and not state["boundary_reached"]:
+                            state["boundary_reached"] = True
+
+            # Merge all previously known failures with new rows; active notifications stay open
+            # while task pages are still being discovered or a node is temporarily unavailable.
+            for key, state in states.items():
+                instance = state["entry"]["instance"]
+                node_name = state["entry"]["node"].node
+                tasks_by_node[key] = [*tasks_by_node.get(key, []), *(
+                    {**row.model_dump(), "instance": instance} for row in state["rows"]
+                )]
+                if not state["requested"]:
+                    complete = False
+                if state["active"]:
+                    complete = False
+                    old_cursor = state["continuation"]
+                    boundary = state["last_row"] if state["boundary_reached"] else None
+                    if boundary:
+                        continuations[key] = {
+                            "boundary_starttime": boundary.starttime,
+                            "boundary_upid": boundary.upid,
+                        }
+                    elif old_cursor:
+                        continuations[key] = old_cursor
+                    logger.warning(
+                        "Truncated Proxmox task history for node %s after %d pages "
+                        "(%d tasks fetched); remaining history deferred",
+                        node_name, state["pages"], state["start"],
+                    )
+                elif state["failed"]:
+                    complete = False
+                    boundary = state["last_row"] if state["boundary_reached"] else None
+                    if boundary:
+                        continuations[key] = {
+                            "boundary_starttime": boundary.starttime,
+                            "boundary_upid": boundary.upid,
+                        }
+                    elif state["continuation"]:
+                        continuations[key] = state["continuation"]
+                elif state["continuation"] and not state["boundary_reached"]:
+                    complete = False
+                    continuations[key] = state["continuation"]
+
+            # A successful node listing that omits a previously known node gets a short grace
+            # period, preventing one transient omission from resolving and re-opening its alerts.
+            present_keys = set(node_keys)
+            previous_node_keys = set(tasks_by_node) | set(previous_continuations) | set(previous_missing)
+            for key in previous_node_keys:
+                old_rows = tasks_by_node.get(key, [])
+                instance = key.split(":", 1)[0]
+                if key in present_keys or instance in failed_instances:
+                    continue
+                if instance not in listed_instances:
+                    tasks_by_node.pop(key, None)
+                    continue
+                missing_count = int(previous_missing.get(key, 0)) + 1
+                if missing_count <= _PROXMOX_MISSING_NODE_GRACE_POLLS:
+                    missing_nodes[key] = missing_count
+                    if key in previous_continuations:
+                        continuations[key] = previous_continuations[key]
+                    tasks_by_node[key] = old_rows
+                    complete = False
+                else:
+                    tasks_by_node.pop(key, None)
+
+        all_tasks = [row for rows in tasks_by_node.values() for row in rows]
+        tasks = list({row["upid"]: row for row in all_tasks if row["endtime"] >= cutoff}.values())
+        tasks.sort(key=lambda row: row["endtime"], reverse=True)
+        await redis_cache.set(
+            CACHE_PROXMOX_FAILED_TASKS,
+            {
+                "tasks": tasks,
+                "complete": complete,
+                "continuations": continuations,
+                "missing_nodes": missing_nodes,
+                "next_node_key": node_keys[pointer] if node_keys else None,
+            },
+        )
+    except Exception:
+        logger.exception("Failed to poll Proxmox tasks")
 
 
 async def poll_speedtest() -> None:

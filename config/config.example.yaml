@@ -45,6 +45,7 @@ polling:
   topology: 300
   interfaces: 60
   proxmox: 60
+  proxmox_tasks: 300  # Failed task history, seconds
 
 # Notifications
 notifications:

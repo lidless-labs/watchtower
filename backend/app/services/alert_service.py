@@ -8,11 +8,12 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 from ..cache import redis_cache
-from ..config import get_config
+from ..config import get_config, get_settings
 from ..models.alert import Alert, AlertStatus, AlertSeverity
 from ..models.device import DeviceStatus
 from .notification_service import notification_service
@@ -27,6 +28,8 @@ _NOTIFICATION_QUEUE_MAXSIZE = 1000
 # Override the pending snapshot cap with WATCHTOWER_NOTIFICATION_PENDING_MAXSIZE.
 _NOTIFICATION_PENDING_MAXSIZE = 500
 _NOTIFICATION_PENDING_MAXSIZE_ENV = "WATCHTOWER_NOTIFICATION_PENDING_MAXSIZE"
+_PROXMOX_TASK_ALERT_LIMIT = 20
+_PROXMOX_TASK_ALERT_LIMIT_ENV = "WATCHTOWER_PROXMOX_MAX_TASK_ALERTS"
 _NOTIFICATION_SNAPSHOT_LOCK = "watchtower:notification_snapshot_lock"
 _NOTIFICATION_WORKER_CONCURRENCY = 5
 _NOTIFICATION_DRAIN_TIMEOUT = 10.0
@@ -68,6 +71,26 @@ def _pending_notification_limit() -> int:
         logger.warning("%s must be positive; using default pending limit %d", _NOTIFICATION_PENDING_MAXSIZE_ENV, _NOTIFICATION_PENDING_MAXSIZE)
         return _NOTIFICATION_PENDING_MAXSIZE
     return value
+
+
+def _proxmox_task_alert_limit() -> int:
+    configured = os.getenv(_PROXMOX_TASK_ALERT_LIMIT_ENV)
+    if configured is None:
+        value = _PROXMOX_TASK_ALERT_LIMIT
+    else:
+        try:
+            value = int(configured)
+            if value < 0:
+                raise ValueError("must not be negative")
+        except ValueError:
+            logger.warning(
+                "Invalid %s value; using default task alert limit %d",
+                _PROXMOX_TASK_ALERT_LIMIT_ENV,
+                _PROXMOX_TASK_ALERT_LIMIT,
+            )
+            value = _PROXMOX_TASK_ALERT_LIMIT
+    # Reserve one pending slot for the summary alert.
+    return min(value, max(0, _pending_notification_limit() - 1))
 
 
 def _normalize_pending_notifications(raw_pending) -> list[dict]:
@@ -418,12 +441,59 @@ async def _get_librenms_alerts() -> list[Alert]:
     return alerts
 
 
+async def _get_proxmox_task_alerts(*, strict: bool = False) -> list[Alert]:
+    from ..polling.scheduler import (
+        CACHE_PROXMOX_FAILED_TASKS, CACHE_ACKNOWLEDGED_ALERTS, PROXMOX_TASK_WINDOW,
+    )
+
+    if not get_settings().get_all_proxmox_configs():
+        return []
+    snapshot = await redis_cache.get_json(CACHE_PROXMOX_FAILED_TASKS) or {}
+    if strict and not snapshot.get("complete", False):
+        logger.warning("Collecting retained alerts from an incomplete Proxmox task snapshot")
+    acknowledged = await redis_cache.smembers(CACHE_ACKNOWLEDGED_ALERTS)
+    since = int(time.time()) - PROXMOX_TASK_WINDOW
+    recent_tasks = sorted(
+        (task for task in snapshot.get("tasks", []) if task["endtime"] >= since),
+        key=lambda task: task["endtime"],
+        reverse=True,
+    )
+    task_alert_limit = _proxmox_task_alert_limit()
+    visible_tasks = recent_tasks[:task_alert_limit]
+    overflow_count = len(recent_tasks) - len(visible_tasks)
+    alerts = []
+    for task in visible_tasks:
+        alert_id = f"proxmox-task-{task['upid']}"
+        label = "Backup" if task["category"] == "backup" else "Task"
+        alerts.append(Alert(
+            id=alert_id,
+            device_id=f"{task['instance']}:{task['node']}",
+            severity=AlertSeverity.WARNING,
+            message=f"{label} failed on {task['node']}: {task['type']}",
+            details=task["status"],
+            status=AlertStatus.ACKNOWLEDGED if alert_id in acknowledged else AlertStatus.ACTIVE,
+            timestamp=datetime.utcfromtimestamp(task["endtime"]),
+        ))
+    if overflow_count:
+        alerts.append(Alert(
+            id="proxmox-task-overflow",
+            device_id="Proxmox",
+            severity=AlertSeverity.WARNING,
+            message=f"{overflow_count} more failed tasks in the last 24h",
+            details="Additional failed tasks are available in the failed tasks API.",
+            status=AlertStatus.ACTIVE,
+            timestamp=datetime.utcfromtimestamp(recent_tasks[task_alert_limit]["endtime"]),
+        ))
+    return alerts
+
+
 async def get_alerts(*, strict: bool = False, topology_loader=None) -> list[Alert]:
-    """Collect both alert sources; polling requires a complete snapshot."""
+    """Collect alert sources; incomplete Proxmox snapshots retain their known alerts."""
     alerts = []
     collectors = (
         lambda: _get_device_down_alerts(topology_loader),
         _get_librenms_alerts,
+        lambda: _get_proxmox_task_alerts(strict=strict),
     )
     for collect in collectors:
         try:
