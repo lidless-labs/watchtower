@@ -163,11 +163,13 @@ class ProxmoxClient:
         except httpx.HTTPStatusError:
             return None
 
-    async def get_failed_tasks(self, node: str, since: int, limit: int) -> list[ProxmoxFailedTask]:
+    async def get_failed_tasks(
+        self, node: str, since: int, limit: int, start: int = 0,
+    ) -> list[ProxmoxFailedTask]:
         """Read completed errors from the bounded node task history."""
         data = await self._get(
             f"/nodes/{_path_segment(node)}/tasks",
-            params={"errors": 1, "since": since, "limit": limit},
+            params={"errors": 1, "since": since, "limit": limit, "start": start},
         )
         tasks = []
         for raw in data["data"]:

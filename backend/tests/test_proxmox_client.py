@@ -220,7 +220,7 @@ async def test_failed_tasks_encodes_node_and_forwards_bounds(make_client):
     def handler(request):
         assert request.method == "GET"
         assert request.url.raw_path.startswith(b"/api2/json/nodes/pve%2Fa/tasks?")
-        assert dict(request.url.params) == {"errors": "1", "since": "123", "limit": "7"}
+        assert dict(request.url.params) == {"errors": "1", "since": "123", "limit": "7", "start": "0"}
         return httpx.Response(200, json={"data": []})
 
     async with make_client(handler) as client:

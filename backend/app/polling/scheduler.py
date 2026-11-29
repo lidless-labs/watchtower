@@ -43,6 +43,7 @@ CACHE_PROXMOX = "watchtower:proxmox"
 CACHE_PROXMOX_FAILED_TASKS = "watchtower:proxmox_failed_tasks"
 PROXMOX_TASK_WINDOW = 24 * 60 * 60
 _PROXMOX_TASK_LIMIT = 1000
+_PROXMOX_TASK_MAX_PAGES = 10
 CACHE_PROXMOX_VMS = "watchtower:proxmox_vms"
 CACHE_LINKS = "watchtower:links"
 CACHE_VLANS = "watchtower:vlans"
@@ -694,7 +695,7 @@ async def poll_proxmox() -> None:
 
 
 async def poll_proxmox_tasks() -> None:
-    """Cache bounded task history, retaining failed sources on incomplete polls.
+    """Cache recent task history, retaining failed sources on incomplete polls.
 
     A single snapshot contains both rows and completeness. Notification polling
     must never interpret a failed node fetch as a recovery.
@@ -705,7 +706,10 @@ async def poll_proxmox_tasks() -> None:
         since = int(time.time()) - PROXMOX_TASK_WINDOW
         tasks = []
         complete = True
+        continuations = {}
         semaphore = asyncio.Semaphore(_PROXMOX_NODE_FETCH_CONCURRENCY)
+        page_budget_lock = asyncio.Lock()
+        pages_used = 0
 
         for instance, config in configs:
             try:
@@ -716,35 +720,73 @@ async def poll_proxmox_tasks() -> None:
                     nodes = await asyncio.wait_for(client.get_nodes(), _PROXMOX_NODE_FETCH_TIMEOUT)
 
                     async def fetch(node):
+                        nonlocal pages_used
+                        key = f"{instance}:{node.node}"
+                        continuation = (previous.get("continuations") or {}).get(key)
+                        node_since = int(continuation["since"]) if continuation else since
+                        start = int(continuation["start"]) if continuation else 0
+                        rows = []
+                        pages_fetched = 0
                         try:
-                            async with semaphore:
-                                rows = await asyncio.wait_for(
-                                    client.get_failed_tasks(node.node, since, _PROXMOX_TASK_LIMIT),
-                                    _PROXMOX_NODE_FETCH_TIMEOUT,
-                                )
-                            return node.node, rows
+                            while True:
+                                async with page_budget_lock:
+                                    if pages_used >= _PROXMOX_TASK_MAX_PAGES:
+                                        break
+                                    pages_used += 1
+                                async with semaphore:
+                                    page_rows = await asyncio.wait_for(
+                                        client.get_failed_tasks(
+                                            node.node, node_since, _PROXMOX_TASK_LIMIT, start=start,
+                                        ),
+                                        _PROXMOX_NODE_FETCH_TIMEOUT,
+                                    )
+                                pages_fetched += 1
+                                rows.extend(page_rows)
+                                if len(page_rows) < _PROXMOX_TASK_LIMIT:
+                                    return node.node, rows, None, False
+                                start += len(page_rows)
+                            logger.warning(
+                                "Truncated Proxmox task history for node %s after %d pages "
+                                "(%d tasks fetched); remaining history deferred",
+                                node.node, pages_fetched, len(rows),
+                            )
+                            return node.node, rows, {"since": node_since, "start": start}, True
                         except Exception:
                             logger.warning("Failed fetching Proxmox tasks for node %s", node.node, exc_info=True)
-                            return node.node, None
+                            return node.node, None, continuation, False
 
                     results = await asyncio.gather(*(fetch(node) for node in nodes))
-                    for node, rows in results:
+                    for node, rows, continuation, truncated in results:
+                        key = f"{instance}:{node}"
+                        if continuation:
+                            continuations[key] = continuation
                         if rows is None:
                             complete = False
                             tasks.extend(t for t in previous.get("tasks", [])
                                          if t["instance"] == instance and t["node"] == node)
                         else:
-                            if len(rows) >= _PROXMOX_TASK_LIMIT:
+                            if truncated:
                                 complete = False
+                            if truncated or key in (previous.get("continuations") or {}):
+                                tasks.extend(t for t in previous.get("tasks", [])
+                                             if t["instance"] == instance and t["node"] == node)
                             tasks.extend({**row.model_dump(), "instance": instance} for row in rows)
             except Exception:
                 complete = False
                 logger.warning("Failed fetching Proxmox task history for instance %s", instance, exc_info=True)
                 tasks.extend(t for t in previous.get("tasks", []) if t["instance"] == instance)
+                continuations.update({
+                    key: value
+                    for key, value in (previous.get("continuations") or {}).items()
+                    if key.startswith(f"{instance}:")
+                })
 
         tasks = list({t["upid"]: t for t in tasks if t["endtime"] >= since}.values())
         tasks.sort(key=lambda t: t["endtime"], reverse=True)
-        await redis_cache.set(CACHE_PROXMOX_FAILED_TASKS, {"tasks": tasks, "complete": complete})
+        await redis_cache.set(
+            CACHE_PROXMOX_FAILED_TASKS,
+            {"tasks": tasks, "complete": complete, "continuations": continuations},
+        )
     except Exception:
         logger.exception("Failed to poll Proxmox tasks")
 

@@ -26,27 +26,31 @@ def task(upid="UPID:fixture:backup", *, age=60, kind="vzdump", status="backup fa
 
 @pytest.fixture
 async def failed_tasks(monkeypatch, wired_redis_cache):
-    state = SimpleNamespace(rows=[task()], rows_b=[], slow=False, broken=False, configured=True, requests=[])
+    state = SimpleNamespace(
+        rows=[task()], rows_b=[], nodes=[
+            {"node": "pve-a", "status": "online"}, {"node": "pve-b", "status": "online"},
+        ], slow=False, broken=False, configured=True, requests=[],
+    )
 
     async def handler(request):
         state.requests.append(request)
         assert request.method == "GET"
         if request.url.path.endswith("/nodes"):
-            return httpx.Response(200, json={"data": [
-                {"node": "pve-a", "status": "online"},
-                {"node": "pve-b", "status": "online"},
-            ]})
+            return httpx.Response(200, json={"data": state.nodes})
         assert request.url.path.endswith("/tasks")
         assert request.url.params["errors"] == "1"
         assert int(request.url.params["since"]) <= int(time.time()) - 86400
-        assert request.url.params["limit"] == "1000"
+        assert request.url.params["limit"] == str(polling._PROXMOX_TASK_LIMIT)
+        start = int(request.url.params["start"])
         if "/pve-b/" in request.url.path:
             if state.slow:
                 await asyncio.sleep(1)
             if state.broken:
                 return httpx.Response(500)
-            return httpx.Response(200, json={"data": state.rows_b})
-        return httpx.Response(200, json={"data": state.rows})
+            return httpx.Response(200, json={"data": state.rows_b[start:start + int(request.url.params["limit"])]})
+        return httpx.Response(200, json={
+            "data": state.rows[start:start + int(request.url.params["limit"])]
+        })
 
     class Client(ProxmoxClient):
         async def __aenter__(self):
@@ -63,6 +67,7 @@ async def failed_tasks(monkeypatch, wired_redis_cache):
     upstream = AsyncMock()
     upstream.__aenter__.return_value = upstream
     upstream.get_active_alerts.return_value = []
+    state.upstream = upstream
     monkeypatch.setattr(polling, "LibreNMSClient", lambda: upstream)
     monkeypatch.setattr(aggregator, "get_aggregated_topology", AsyncMock(return_value=SimpleNamespace(devices={})))
     monkeypatch.setattr(polling, "_fire_and_forget_history", lambda coro, operation: coro.close())
@@ -102,7 +107,9 @@ async def test_backup_api_alert_and_notification_dedup(failed_tasks):
 
 
 @pytest.mark.parametrize("failure", ["slow", "broken"])
-async def test_failed_node_keeps_other_results_and_defers_transitions(failed_tasks, monkeypatch, caplog, failure):
+async def test_failed_node_keeps_other_results_and_processes_known_transitions(
+    failed_tasks, monkeypatch, caplog, failure,
+):
     failed_tasks.rows_b = [task("UPID:fixture:other-node")]
     await polling.poll_proxmox_tasks()
     await polling.poll_alerts()
@@ -118,7 +125,9 @@ async def test_failed_node_keeps_other_results_and_defers_transitions(failed_tas
     assert snapshot["complete"] is False
     assert "Failed fetching Proxmox tasks for node pve-b" in caplog.text
     await polling.poll_alerts()
-    assert await polling.redis_cache.get_json(alert_service.CACHE_NOTIFICATION_ALERTS) == before
+    partial = await polling.redis_cache.get_json(alert_service.CACHE_NOTIFICATION_ALERTS)
+    assert partial != before
+    assert "proxmox-task-UPID:fixture:new" in partial["open_alerts"]
     setattr(failed_tasks, failure, False)
     await polling.poll_proxmox_tasks()
     await polling.poll_alerts()
@@ -142,6 +151,71 @@ async def test_old_and_successful_tasks_filtered_and_age_out_recovers(failed_tas
     await alert_service.shutdown_notification_worker()
     assert failed_tasks.dispatch.await_count == 4
     assert all(c.kwargs.get("is_recovery") for c in failed_tasks.dispatch.call_args_list[2:])
+
+
+async def test_failed_tasks_fetches_multiple_pages(failed_tasks, monkeypatch):
+    monkeypatch.setattr(polling, "_PROXMOX_TASK_LIMIT", 2)
+    failed_tasks.rows = [task(f"task-{index}") for index in range(5)]
+
+    await polling.poll_proxmox_tasks()
+
+    snapshot = await polling.redis_cache.get_json(polling.CACHE_PROXMOX_FAILED_TASKS)
+    starts = [int(request.url.params["start"]) for request in failed_tasks.requests
+              if "/pve-a/tasks" in request.url.path]
+    assert starts == [0, 2, 4]
+    assert {item["upid"] for item in snapshot["tasks"]} == {f"task-{index}" for index in range(5)}
+    assert snapshot["complete"] is True
+    assert snapshot["continuations"] == {}
+
+
+async def test_failed_tasks_page_cap_continues_on_next_poll(failed_tasks, monkeypatch, caplog):
+    monkeypatch.setattr(polling, "_PROXMOX_TASK_LIMIT", 2)
+    monkeypatch.setattr(polling, "_PROXMOX_TASK_MAX_PAGES", 2)
+    failed_tasks.nodes = [{"node": "pve-a", "status": "online"}]
+    failed_tasks.rows = [task(f"task-{index}") for index in range(5)]
+
+    await polling.poll_proxmox_tasks()
+    first = await polling.redis_cache.get_json(polling.CACHE_PROXMOX_FAILED_TASKS)
+    assert {item["upid"] for item in first["tasks"]} == {"task-0", "task-1", "task-2", "task-3"}
+    assert first["complete"] is False
+    continuation = first["continuations"]["primary:pve-a"]
+    assert int(continuation["since"]) <= int(time.time()) - 86400
+    assert continuation["start"] == 4
+    assert "Truncated Proxmox task history for node pve-a after 2 pages (4 tasks fetched)" in caplog.text
+
+    await polling.poll_proxmox_tasks()
+    second = await polling.redis_cache.get_json(polling.CACHE_PROXMOX_FAILED_TASKS)
+    starts = [int(request.url.params["start"]) for request in failed_tasks.requests
+              if "/pve-a/tasks" in request.url.path]
+    assert starts == [0, 2, 4]
+    assert {item["upid"] for item in second["tasks"]} == {f"task-{index}" for index in range(5)}
+    assert second["complete"] is True
+    assert second["continuations"] == {}
+
+
+async def test_incomplete_task_snapshot_does_not_block_other_alert_transitions(
+    failed_tasks, monkeypatch,
+):
+    monkeypatch.setattr(polling, "_PROXMOX_TASK_LIMIT", 1)
+    monkeypatch.setattr(polling, "_PROXMOX_TASK_MAX_PAGES", 1)
+    failed_tasks.nodes = [{"node": "pve-a", "status": "online"}]
+    failed_tasks.rows = [task("task-0"), task("task-1")]
+    failed_tasks.upstream.get_active_alerts.return_value = [SimpleNamespace(
+        id=42, device_id=7, hostname="fixture-device", state=1,
+        severity="critical", title="Fixture alert", timestamp=None,
+    )]
+
+    await polling.poll_proxmox_tasks()
+    snapshot = await polling.redis_cache.get_json(polling.CACHE_PROXMOX_FAILED_TASKS)
+    assert snapshot["complete"] is False
+
+    await polling.poll_alerts()
+    await alert_service.shutdown_notification_worker()
+
+    assert failed_tasks.dispatch.await_count == 2
+    assert {call.kwargs["alert_id"] for call in failed_tasks.dispatch.call_args_list} == {
+        "librenms-42", "proxmox-task-task-0",
+    }
 
 
 async def test_pending_notification_retried_without_duplicate_transition(failed_tasks):

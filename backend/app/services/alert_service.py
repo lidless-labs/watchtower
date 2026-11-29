@@ -428,7 +428,7 @@ async def _get_proxmox_task_alerts(*, strict: bool = False) -> list[Alert]:
         return []
     snapshot = await redis_cache.get_json(CACHE_PROXMOX_FAILED_TASKS) or {}
     if strict and not snapshot.get("complete", False):
-        raise RuntimeError("Incomplete Proxmox task snapshot")
+        logger.warning("Collecting retained alerts from an incomplete Proxmox task snapshot")
     acknowledged = await redis_cache.smembers(CACHE_ACKNOWLEDGED_ALERTS)
     since = int(time.time()) - PROXMOX_TASK_WINDOW
     alerts = []
@@ -450,7 +450,7 @@ async def _get_proxmox_task_alerts(*, strict: bool = False) -> list[Alert]:
 
 
 async def get_alerts(*, strict: bool = False, topology_loader=None) -> list[Alert]:
-    """Collect alert sources; polling requires a complete snapshot."""
+    """Collect alert sources; incomplete Proxmox snapshots retain their known alerts."""
     alerts = []
     collectors = (
         lambda: _get_device_down_alerts(topology_loader),
