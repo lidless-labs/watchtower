@@ -74,6 +74,37 @@ flowchart LR
 - Watchtower uses authenticated sessions with viewer, operator, and admin roles. Production first login requires `WATCHTOWER_BOOTSTRAP_TOKEN`. Acknowledging or unmuting a LibreNMS alert writes back to LibreNMS.
 - Read [`scripts/`](scripts/) before running operational commands. The update script rebuilds and restarts Watchtower. The backup and restore scripts handle config and runtime data. The InfluxDB setup and live smoke scripts can change a running installation. See [backup and restore](docs/backup-restore.md) and the [security policy](SECURITY.md).
 
+## Why not Grafana, LibreNMS UI alone, or Uptime Kuma?
+
+| Tool | Primary job | Topology + Proxmox + LibreNMS in one view | Setup overhead |
+| --- | --- | --- | --- |
+| **watchtower** | Unified homelab/SMB NOC wallboard combining LibreNMS devices, topology, alerts, and Proxmox VM metrics | Yes, built-in | Single FastAPI + React stack |
+| Grafana | General-purpose metric graphing | Requires building and maintaining custom dashboards and exporters | High initial dashboard work |
+| LibreNMS Web UI | Deep SNMP poller and device admin | No Proxmox guest/cluster view | Built-in |
+| Uptime Kuma | Synthetic HTTP/TCP/ping uptime checks | No SNMP port throughput or Proxmox VM telemetry | Very low |
+
+Keep LibreNMS as your SNMP poller and Grafana for custom long-term time-series analytics. Use `watchtower` when you want one live NOC screen that folds LibreNMS interfaces, alerts, and network topology together with Proxmox node and VM health.
+
+## FAQ
+
+**Does `watchtower` replace LibreNMS or Proxmox?**
+No. It reads from your existing LibreNMS and Proxmox APIs and combines them into a single real-time dashboard over WebSockets.
+
+**Does `watchtower` require cloud connectivity?**
+No. It is 100% self-hosted on your local network under the MIT license.
+
+**Can I query the same LibreNMS and Proxmox data from an AI agent?**
+Yes. Pair `watchtower` with [librenmsctrl](https://github.com/lidless-labs/librenmsctrl) and [proxmox-mcp](https://github.com/lidless-labs/proxmox-mcp).
+
+## Part of Lidless Labs
+
+`watchtower` is maintained by [Lidless Labs](https://lidless.dev) ([GitHub](https://github.com/lidless-labs)). Related NetOps and homelab tools:
+
+- [cutsheet](https://github.com/lidless-labs/cutsheet) - self-hosted network config diff and risk analysis (Oxidized alternative)
+- [librenmsctrl](https://github.com/lidless-labs/librenmsctrl) - LibreNMS devices, ports, and alerts over CLI and MCP
+- [proxmox-mcp](https://github.com/lidless-labs/proxmox-mcp) - Proxmox VE MCP server and CLI with gated writes
+- [proxguard](https://github.com/lidless-labs/proxguard) - Proxmox VE CIS benchmark security auditor
+
 ## Development
 
 Run `./scripts/verify` from the repo root after installing the dependencies above. It runs Ruff and pytest for the backend, then ESLint, Vitest, and the frontend build. Backend unit tests use fakeredis. [CI](.github/workflows/ci.yml) supplies Redis for integration tests and also runs Playwright browser smoke tests and dependency audits.
