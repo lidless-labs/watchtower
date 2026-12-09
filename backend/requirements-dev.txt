@@ -12,5 +12,5 @@ pytest-cov>=4.1.0
 fakeredis[lua]>=2.20.0  # [lua] extra is required: ratelimit.py uses EVAL scripts
 
 # Lint and dependency audit
-ruff==0.15.20
+ruff==0.17.6
 pip-audit>=2.9.0
