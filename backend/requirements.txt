@@ -32,4 +32,4 @@ pyyaml==6.0.1
 websockets==12.0
 
 # Email notifications
-aiosmtplib>=2.0.0
+aiosmtplib>=5.1.3
