@@ -11,7 +11,7 @@
     "test:e2e": "playwright test --workers=1"
   },
   "dependencies": {
-    "@vercel/analytics": "^1.6.1",
+    "@vercel/analytics": "^2.0.1",
     "axios": "^1.6.7",
     "clsx": "^2.1.0",
     "lucide-react": "^0.577.0",
